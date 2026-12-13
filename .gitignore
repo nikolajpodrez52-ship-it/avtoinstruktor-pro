@@ -1,0 +1,10 @@
+node_modules/
+dist/
+.output/
+.nitro/
+.tanstack/
+.vite/
+*.local
+.env
+.env.*
+!.env.example

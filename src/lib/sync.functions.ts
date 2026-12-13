@@ -1,5 +1,6 @@
 import { createServerFn } from "@tanstack/react-start";
 import { authMiddleware } from "@/lib/auth/middleware";
+import { sessionBookUserId } from "@/lib/book-user";
 import { getSql } from "@/lib/db";
 import { emptyBook, localWins, sanitizeBook, type Book, type SyncedBook } from "@/lib/book";
 
@@ -23,7 +24,8 @@ function toSynced(row: Row | null): SyncedBook {
 export const pullBook = createServerFn({ method: "GET" })
   .middleware([authMiddleware])
   .handler(async ({ context }): Promise<SyncedBook> => {
-    return toSynced(await readRow(context.userId));
+    const userId = sessionBookUserId(context.userId);
+    return toSynced(await readRow(userId));
   });
 
 export const pushBook = createServerFn({ method: "POST" })
@@ -38,7 +40,8 @@ export const pushBook = createServerFn({ method: "POST" })
   })
   .handler(async ({ context, data }): Promise<SyncedBook & { applied: boolean }> => {
     const sql = await getSql();
-    const current = await readRow(context.userId);
+    const userId = sessionBookUserId(context.userId, data);
+    const current = await readRow(userId);
     const remote = toSynced(current);
     if (current && !localWins(data.book, remote.book)) {
       return { ...remote, applied: data.book.updatedAt === remote.book.updatedAt };
@@ -47,7 +50,7 @@ export const pushBook = createServerFn({ method: "POST" })
     const payload = JSON.stringify(data.book);
     await sql`
       insert into instructor_books (user_id, revision, updated_at, payload)
-      values (${context.userId}, ${nextRevision}, ${data.book.updatedAt}, ${payload}::jsonb)
+      values (${userId}, ${nextRevision}, ${data.book.updatedAt}, ${payload}::jsonb)
       on conflict (user_id) do update
       set revision = ${nextRevision},
           updated_at = ${data.book.updatedAt},
