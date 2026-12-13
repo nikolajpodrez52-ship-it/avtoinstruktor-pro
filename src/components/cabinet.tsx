@@ -1,1129 +1,646 @@
-import { useEffect, useRef, useState, type ReactNode } from "react";
 import { Link } from "@tanstack/react-router";
+import { useEffect, useMemo, useState } from "react";
 import {
-  FILL_LABEL,
+  CalendarDays,
+  Car,
+  Moon,
+  Phone,
+  Plus,
+  RefreshCw,
+  Sun,
+  Users,
+  Wallet,
+} from "lucide-react";
+import { UserButton } from "@/lib/auth/gates";
+import { useCurrentUserState } from "@/lib/auth/use-current-user";
+import {
   THEORY,
+  FILL_LABEL,
+  FILL_ORDER,
   addDays,
   earn,
   emptyBook,
   hm,
-  localWins,
   longDay,
   planMonth,
+  routeMinutes,
   rub,
+  sanitizeBook,
   shortDate,
   studentInfo,
   suggestLessons,
   today,
   toMins,
-  weekday,
   weekStart,
+  weekday,
   type Book,
   type FillPriority,
   type Lesson,
-  type LessonStatus,
-  type MoneyRow,
-  type Student,
-  type SyncedBook,
   type Theory,
 } from "@/lib/book";
-import { authEnabled, signOut } from "@/lib/auth/client";
-import { useCurrentUserState } from "@/lib/auth/use-current-user";
-import { shouldSyncBook } from "@/lib/sync-policy";
-import {
-  allowLocalWrites,
-  clearLocalBook,
-  loadLocalBook,
-  pushLocalBook,
-  reconcile,
-  saveLocalBook,
-} from "@/lib/sync-store";
+import { hydrateLocalBook, reconcile, saveLocalBook } from "@/lib/sync-store";
+import { askReminders, initMonitoring, initPush, pushAppEnabled, remind, sentryEnabled } from "@/lib/monitor";
 
-const DAY_START = 7 * 60;
-const HOUR_PX = 56;
-const HOURS = Array.from({ length: 13 }, (_, i) => 7 + i);
-const WEEKDAYS = ["вс", "пн", "вт", "ср", "чт", "пт", "сб"];
-const STATUS_LABEL: Record<LessonStatus, string> = {
-  plan: "План",
-  done: "Проведено",
-  noshow: "Неявка",
-  cancel: "Отмена",
-};
-
-type Tab = "day" | "students" | "money" | "odo" | "more";
-type MoneyBucket = "extra" | "fuel" | "wash";
-
+type Tab = "home" | "day" | "people" | "money" | "more";
+type Filter = "all" | "away" | "mute" | "low";
 type Sheet =
-  | null
-  | { kind: "lesson"; id?: string; date: string; time: string; sid: string; dur: string; route: boolean; s: LessonStatus }
-  | { kind: "student"; id?: string; name: string; phone: string; pkg: string; dur: "60" | "90"; vip: boolean; note: string; th: Theory; thd: string; card: string; miss: string; try: string }
-  | { kind: "money"; bucket: MoneyBucket; d: string; sum: string; note: string; t: "" | "gas" | "pet"; l: string }
-  | { kind: "fill" };
+  | { mode: "lesson"; id: string; sid: string; date: string; time: string; dur: number; route: boolean }
+  | null;
 
-type Reconciled = Awaited<ReturnType<typeof reconcile>>;
+const SLOTS = Array.from({ length: 27 }, (_, i) => 7 * 60 + i * 30);
 
-const reconcileInflight = new Map<string, Promise<Reconciled>>();
-
-function reconcileUser(userId: string) {
-  const existing = reconcileInflight.get(userId);
-  if (existing) return existing;
-  const pending = reconcile().catch((error: unknown) => {
-    reconcileInflight.delete(userId);
-    throw error;
-  });
-  reconcileInflight.set(userId, pending);
-  return pending;
+function tel(phone: string) {
+  return "tel:" + phone.replace(/[^\d+]/g, "");
 }
-
-function resetReconcile(userId?: string) {
-  if (userId) reconcileInflight.delete(userId);
-  else reconcileInflight.clear();
-}
-
-function blankStudent(): Extract<Sheet, { kind: "student" }> {
-  return {
-    kind: "student",
-    name: "",
-    phone: "",
-    pkg: "10",
-    dur: "60",
-    vip: false,
-    note: "",
-    th: "",
-    thd: "",
-    card: "",
-    miss: "0",
-    try: "",
-  };
-}
-
-function studentSheet(student: Student): Extract<Sheet, { kind: "student" }> {
-  return {
-    kind: "student",
-    id: student.id,
-    name: student.name,
-    phone: student.phone,
-    pkg: String(student.pkg),
-    dur: student.dur === 90 ? "90" : "60",
-    vip: student.vip,
-    note: student.note,
-    th: student.th,
-    thd: student.thd,
-    card: student.card,
-    miss: String(student.miss),
-    try: student.try,
-  };
-}
-
-function moveOrder(order: FillPriority[], index: number, dir: -1 | 1): FillPriority[] {
-  const next = order.slice();
-  const target = index + dir;
-  if (target < 0 || target >= next.length) return order;
-  const current = next[index];
-  const swap = next[target];
-  if (!current || !swap) return order;
-  next[index] = swap;
-  next[target] = current;
-  return next;
-}
-
-function fillDates(book: Book, start: string) {
-  const dates: string[] = [];
-  for (let i = 0; i < 7; i += 1) {
-    const iso = addDays(start, i);
-    const day = weekday(iso);
-    if (!book.fill.weekends && (day === 0 || day === 6)) continue;
-    dates.push(iso);
-  }
-  return dates;
-}
-
-function nameOf(book: Book, sid: string) {
-  return book.students.find((student) => student.id === sid)?.name ?? "Ученик";
-}
-
-function ruLessons(n: number) {
-  const n10 = n % 10;
-  const n100 = n % 100;
-  if (n10 === 1 && n100 !== 11) return `${n} занятие`;
-  if (n10 >= 2 && n10 <= 4 && (n100 < 12 || n100 > 14)) return `${n} занятия`;
-  return `${n} занятий`;
+function sms(phone: string, body: string) {
+  const n = phone.replace(/[^\d+]/g, "");
+  const sep = /iPhone|iPad|Mac/.test(navigator.userAgent) ? "&" : "?";
+  return `sms:${n}${sep}body=${encodeURIComponent(body)}`;
 }
 
 export function Cabinet() {
   const { user, isPending } = useCurrentUserState();
-  const sync = shouldSyncBook({
-    authEnabled,
-    isPending,
-    userId: user?.id ?? null,
-    isDevFallback: user?.isDevFallback ?? false,
-  });
-  const [tab, setTab] = useState<Tab>("day");
-  const [day, setDay] = useState(today);
-  const [bookState, setBookState] = useState<SyncedBook | null>(null);
+  const [book, setBook] = useState<Book>(() => emptyBook());
+  const [revision, setRevision] = useState(0);
+  const [tab, setTab] = useState<Tab>("home");
+  const [day, setDay] = useState(today());
+  const [filter, setFilter] = useState<Filter>("all");
   const [sheet, setSheet] = useState<Sheet>(null);
-  const [showArchived, setShowArchived] = useState(false);
-  const [notice, setNotice] = useState<string | null>(null);
-  const [syncing, setSyncing] = useState(false);
-  const bookRef = useRef<SyncedBook | null>(null);
-  const syncRef = useRef(false);
-  const syncingRef = useRef(false);
-  const epoch = useRef(0);
-  const pushChain = useRef<Promise<void>>(Promise.resolve());
-  syncRef.current = sync;
-  syncingRef.current = syncing;
+  const [editing, setEditing] = useState<string>("");
+  const [status, setStatus] = useState("На этом телефоне");
+  const [dark, setDark] = useState(false);
+  const [error, setError] = useState("");
+  const [backup, setBackup] = useState("");
+  const [armed, setArmed] = useState(false);
+  const [draft, setDraft] = useState({ name: "", phone: "", pkg: "21", dur: "60", vip: false, note: "" });
+  const [fillFrom, setFillFrom] = useState("07:00");
+  const [fillUntil, setFillUntil] = useState("20:00");
+  const [fillWeekends, setFillWeekends] = useState(false);
+  const [fillOrder, setFillOrder] = useState<FillPriority[]>([...FILL_ORDER]);
+  const [fillNote, setFillNote] = useState("");
 
   useEffect(() => {
-    const local = loadLocalBook();
-    bookRef.current = local;
-    setBookState(local);
+    const stored = localStorage.getItem("aipro-theme");
+    const next = stored === "dark";
+    setDark(next);
+    document.documentElement.dataset.theme = next ? "dark" : "light";
+    void hydrateLocalBook().then((local) => {
+      setBook(local.book);
+      setRevision(local.revision);
+      setFillFrom(local.book.fill.from);
+      setFillUntil(local.book.fill.until);
+      setFillWeekends(local.book.fill.weekends);
+      setFillOrder(local.book.fill.order);
+    });
+    initMonitoring();
+    initPush();
+    if (import.meta.env.PROD && "serviceWorker" in navigator) {
+      void navigator.serviceWorker.register("/sw.js");
+    }
   }, []);
 
   useEffect(() => {
-    if (!sync || !user?.id) return;
-    allowLocalWrites();
-    const token = epoch.current;
-    const userId = user.id;
-    let cancel = false;
-    setSyncing(true);
-    reconcileUser(userId)
-      .then((result) => {
-        if (cancel || epoch.current !== token) return;
-        const current = bookRef.current;
-        const next = current && localWins(current.book, result.book) ? current : result;
-        bookRef.current = next;
-        setBookState(next);
+    if (!user) return;
+    reconcile()
+      .then((nextBook) => {
+        setBook(nextBook.book);
+        setRevision(nextBook.revision);
+        setStatus(nextBook.revision ? "Синхронизировано" : "На телефоне");
       })
-      .catch(() => {
-        if (!cancel) setNotice("Не удалось синхронизировать. Книга остаётся на этом телефоне.");
-      })
-      .finally(() => {
-        if (!cancel && epoch.current === token) setSyncing(false);
-      });
-    return () => {
-      cancel = true;
-    };
-  }, [sync, user?.id]);
+      .catch(() => setStatus("Только телефон"));
+  }, [user]);
 
-  function enqueuePush() {
-    const token = epoch.current;
-    pushChain.current = pushChain.current
-      .catch(() => undefined)
-      .then(async () => {
-        if (!syncRef.current) return;
-        if (epoch.current !== token) return;
-        const result = await pushLocalBook();
-        if (!syncRef.current || epoch.current !== token) return;
-        if (result.stale) {
-          enqueuePush();
-          return;
-        }
-        bookRef.current = result.state;
-        setBookState(result.state);
-      });
-  }
-
-  function commit(update: (book: Book) => Book) {
-    if (syncingRef.current) return;
-    const current = bookRef.current;
-    if (!current) return;
-    const saved = saveLocalBook(update(current.book), current.revision);
-    bookRef.current = saved;
-    setBookState(saved);
-    if (!syncRef.current) return;
-    enqueuePush();
-  }
-
-  async function logout() {
-    epoch.current += 1;
-    setSyncing(false);
-    resetReconcile(user?.id);
-    clearLocalBook();
-    const empty = { revision: 0, book: emptyBook(new Date(0).toISOString()) };
-    bookRef.current = empty;
-    setBookState(empty);
-    setSheet(null);
-    try {
-      await signOut("/");
-    } catch {
-      allowLocalWrites();
-      setNotice("Не удалось выйти. Повторите ещё раз.");
-      try {
-        const restored = await reconcile();
-        bookRef.current = restored;
-        setBookState(restored);
-      } catch {
-        /* the phone copy stays empty until the next successful sync */
+  useEffect(() => {
+    const tick = () => {
+      const now = Date.now();
+      for (const lesson of book.lessons) {
+        if (lesson.s === "cancel" || lesson.s === "done" || !lesson.dt.startsWith(today())) continue;
+        const start = new Date(lesson.dt).getTime();
+        const delta = start - now;
+        if (delta < 0 || delta > 60 * 60 * 1000) continue;
+        const mark = `aipro-notified-${lesson.id}`;
+        if (sessionStorage.getItem(mark)) continue;
+        sessionStorage.setItem(mark, "1");
+        const student = book.students.find((item) => item.id === lesson.sid);
+        remind("Скоро занятие", `${lesson.dt.slice(11, 16)} ${student?.name ?? "ученик"}`);
       }
-    }
-  }
-
-  if (!bookState) {
-    return (
-      <main className="shell">
-        <p className="mark">Автоинструктор PRO</p>
-        <p className="muted">Загрузка…</p>
-      </main>
-    );
-  }
-
-  const book = bookState.book;
-  const active = book.students.filter((student) => !student.arch);
-  const visibleStudents = (showArchived ? book.students : active).slice().sort((a, b) => a.name.localeCompare(b.name, "ru"));
-
-  function openLesson(lesson?: Lesson, time = "09:00") {
-    const student = active[0];
-    setSheet({
-      kind: "lesson",
-      id: lesson?.id,
-      date: lesson?.dt.slice(0, 10) ?? day,
-      time: lesson?.dt.slice(11, 16) || time,
-      sid: lesson?.sid || student?.id || "",
-      dur: String(lesson?.dur ?? student?.dur ?? 60),
-      route: lesson?.route ?? false,
-      s: lesson?.s ?? "plan",
-    });
-  }
-
-  function saveLesson(draft: Extract<Sheet, { kind: "lesson" }>) {
-    if (!draft.sid) {
-      setNotice("Сначала добавьте ученика.");
-      setTab("students");
-      setSheet(blankStudent());
-      return;
-    }
-    const dur = Math.max(30, Number(draft.dur) || 60);
-    const dt = `${draft.date}T${draft.time}`;
-    commit((current) => {
-      const lesson: Lesson = {
-        id: draft.id || crypto.randomUUID(),
-        sid: draft.sid,
-        dt,
-        dur,
-        route: draft.route,
-        s: draft.s,
-      };
-      const lessons = draft.id
-        ? current.lessons.map((item) => (item.id === draft.id ? lesson : item))
-        : [...current.lessons, lesson];
-      return { ...current, lessons };
-    });
-    setSheet(null);
-  }
-
-  function saveStudent(draft: Extract<Sheet, { kind: "student" }>) {
-    const name = draft.name.trim();
-    if (!name) {
-      setNotice("Введите имя ученика.");
-      return;
-    }
-    commit((current) => {
-      const student: Student = {
-        id: draft.id || crypto.randomUUID(),
-        name,
-        phone: draft.phone.trim(),
-        pkg: Math.max(0, Number(draft.pkg) || 0),
-        dur: draft.dur === "90" ? 90 : 60,
-        vip: draft.vip,
-        note: draft.note.trim(),
-        added: current.students.find((item) => item.id === draft.id)?.added || new Date().toISOString(),
-        arch: current.students.find((item) => item.id === draft.id)?.arch ?? false,
-        miss: Math.max(0, Number(draft.miss) || 0),
-        try: draft.try,
-        card: draft.card.trim(),
-        th: draft.th,
-        thd: draft.thd,
-      };
-      const students = draft.id
-        ? current.students.map((item) => (item.id === draft.id ? student : item))
-        : [...current.students, student];
-      return { ...current, students };
-    });
-    setSheet(null);
-  }
-
-  function saveMoney(draft: Extract<Sheet, { kind: "money" }>) {
-    const sum = Number(draft.sum);
-    if (!Number.isFinite(sum)) {
-      setNotice("Введите сумму.");
-      return;
-    }
-    const row: MoneyRow = {
-      id: crypto.randomUUID(),
-      d: draft.d,
-      sum,
-      note: draft.note.trim(),
-      t: draft.bucket === "fuel" && draft.t ? draft.t : undefined,
-      l: draft.bucket === "fuel" ? Number(draft.l) || 0 : undefined,
+      const left = book.odo.lastService + book.odo.interval - book.odo.current;
+      if (book.odo.current > 0 && left >= 0 && left < 500 && !sessionStorage.getItem("aipro-service")) {
+        sessionStorage.setItem("aipro-service", "1");
+        remind("Скоро ТО", `До обслуживания осталось ${left} км`);
+      }
     };
-    commit((current) => ({ ...current, [draft.bucket]: [...current[draft.bucket], row] }));
-    setSheet(null);
-  }
+    tick();
+    const timer = window.setInterval(tick, 60_000);
+    return () => window.clearInterval(timer);
+  }, [book]);
 
-  function applyFill() {
-    const dates = fillDates(book, day);
-    const suggested = suggestLessons(book, dates, {
-      from: book.fill.from,
-      until: book.fill.until,
-      order: book.fill.order,
-    });
-    if (suggested.length === 0) {
-      setNotice("Свободных окон для этих учеников нет.");
+  function commit(next: Book) {
+    const saved = saveLocalBook(next, revision);
+    setBook(saved.book);
+    if (!user) {
+      setStatus("На этом телефоне");
       return;
     }
-    commit((current) => ({ ...current, lessons: [...current.lessons, ...suggested] }));
-    setNotice(`Добавлено ${ruLessons(suggested.length)}.`);
-    setSheet(null);
-    setTab("day");
+    setStatus("Синхронизация");
+    reconcile()
+      .then((remote) => {
+        setBook(remote.book);
+        setRevision(remote.revision);
+        setStatus("Синхронизировано");
+      })
+      .catch(() => setStatus("Только телефон"));
   }
 
-  const account = isPending ? (
-    <span className="muted">…</span>
-  ) : sync && user ? (
-    <button type="button" className="btn" onClick={() => void logout()}>
-      Выйти
-    </button>
-  ) : authEnabled ? (
-    <Link to="/login" className="btn primary">
-      Войти
-    </Link>
-  ) : (
-    <span className="muted">Только на телефоне</span>
-  );
+  function toggleTheme() {
+    const next = !dark;
+    setDark(next);
+    document.documentElement.dataset.theme = next ? "dark" : "light";
+    localStorage.setItem("aipro-theme", next ? "dark" : "light");
+  }
+
+  const active = book.students.filter((s) => !s.arch);
+  const ranked = active
+    .map((s) => ({ s, i: studentInfo(book, s) }))
+    .sort((a, b) => (a.i.card ? -100 : a.s.pkg > 0 ? a.i.left : 999) - (b.i.card ? -100 : b.s.pkg > 0 ? b.i.left : 999));
+  const week = earn(book, weekStart(today()), addDays(weekStart(today()), 7));
+  const away = ranked.filter((x) => x.i.away).length;
+  const mute = ranked.filter((x) => x.i.mute).length;
+  const todayLessons = book.lessons
+    .filter((l) => l.dt.startsWith(today()) && l.s !== "cancel")
+    .sort((a, b) => a.dt.localeCompare(b.dt));
+
+  function openNew(time: string, sid?: string) {
+    const list = ranked.map((x) => x.s);
+    if (!list.length) {
+      setTab("people");
+      return;
+    }
+    const student = list.find((s) => s.id === sid) ?? list[0];
+    setError("");
+    setSheet({
+      mode: "lesson",
+      id: "",
+      sid: student.id,
+      date: day,
+      time,
+      dur: student.dur,
+      route: false,
+    });
+  }
+
+  function openLesson(lesson: Lesson) {
+    setError("");
+    setSheet({
+      mode: "lesson",
+      id: lesson.id,
+      sid: lesson.sid,
+      date: lesson.dt.slice(0, 10),
+      time: lesson.dt.slice(11, 16),
+      dur: lesson.dur,
+      route: lesson.route,
+    });
+  }
+
+  function movePriority(index: number, dir: -1 | 1) {
+    const next = [...fillOrder];
+    const target = index + dir;
+    if (target < 0 || target >= next.length) return;
+    const current = next[index];
+    const other = next[target];
+    if (!current || !other) return;
+    next[index] = other;
+    next[target] = current;
+    setFillOrder(next);
+    commit({ ...book, fill: { from: fillFrom, until: fillUntil, weekends: fillWeekends, order: next } });
+  }
+
+  function runFill(scope: "day" | "week") {
+    const dates =
+      scope === "day"
+        ? [day]
+        : Array.from({ length: 7 }, (_, index) => addDays(weekStart(day), index)).filter(
+            (date) => fillWeekends || (weekday(date) !== 0 && weekday(date) !== 6),
+          );
+    const added = suggestLessons(book, dates, { from: fillFrom, until: fillUntil, perDay: 1, order: fillOrder });
+    const fill = { from: fillFrom, until: fillUntil, weekends: fillWeekends, order: fillOrder };
+    if (!added.length) {
+      setFillNote("Некуда ставить: нет свободного времени или у учеников не осталось занятий.");
+      commit({ ...book, fill });
+      return;
+    }
+    setFillNote(added.length === 1 ? "Добавлено 1 занятие." : `Добавлено ${added.length}.`);
+    commit({ ...book, lessons: [...book.lessons, ...added], fill });
+  }
+
+  function saveLesson() {
+    if (!sheet) return;
+    const start = toMins(sheet.time);
+    const end = start + sheet.dur;
+    const clash = book.lessons.find((l) => {
+      if (l.id === sheet.id || l.s === "cancel" || !l.dt.startsWith(sheet.date)) return false;
+      const a = toMins(l.dt.slice(11, 16));
+      return a < end && a + l.dur > start;
+    });
+    if (clash) {
+      const who = book.students.find((s) => s.id === clash.sid)?.name ?? "";
+      setError(`Время занято: ${clash.dt.slice(11, 16)}–${hm(toMins(clash.dt.slice(11, 16)) + clash.dur)} ${who}`);
+      return;
+    }
+    const dt = `${sheet.date}T${sheet.time}`;
+    const lessons = sheet.id
+      ? book.lessons.map((l) => (l.id === sheet.id ? { ...l, sid: sheet.sid, dt, dur: sheet.dur, route: sheet.route } : l))
+      : [...book.lessons, { id: crypto.randomUUID(), sid: sheet.sid, dt, dur: sheet.dur, route: sheet.route, s: "plan" as const }];
+    setDay(sheet.date);
+    setSheet(null);
+    commit({ ...book, lessons });
+  }
+
+  function setLessonStatus(status: Lesson["s"]) {
+    if (!sheet?.id) return;
+    commit({ ...book, lessons: book.lessons.map((l) => (l.id === sheet.id ? { ...l, s: status } : l)) });
+    setSheet(null);
+  }
+
+  function saveStudent() {
+    if (!draft.name.trim()) {
+      setError("Введите имя.");
+      return;
+    }
+    const patch = {
+      name: draft.name.trim(),
+      phone: draft.phone.trim(),
+      pkg: Math.max(0, Number(draft.pkg) || 0),
+      dur: draft.dur === "90" ? 90 : 60,
+      vip: draft.vip,
+      note: draft.note.trim(),
+    } as const;
+    const students = editing
+      ? book.students.map((s) => (s.id === editing ? { ...s, ...patch } : s))
+      : [
+          ...book.students,
+          {
+            id: crypto.randomUUID(),
+            ...patch,
+            added: new Date().toISOString(),
+            arch: false,
+            miss: 0,
+            try: "",
+            card: "",
+            th: "" as Theory,
+            thd: "",
+          },
+        ];
+    setEditing("");
+    setDraft({ name: "", phone: "", pkg: "21", dur: "60", vip: false, note: "" });
+    setError("");
+    commit({ ...book, students });
+  }
+
+  const dayLessons = book.lessons.filter((l) => l.dt.startsWith(day) && l.s !== "cancel");
+  const plan = useMemo(() => planMonth(book), [book]);
+  const monthStart = today().slice(0, 8) + "01";
+  const monthEndDate = new Date();
+  monthEndDate.setMonth(monthEndDate.getMonth() + 1, 1);
+  const monthEnd = `${monthEndDate.getFullYear()}-${String(monthEndDate.getMonth() + 1).padStart(2, "0")}-01`;
+  const monthEarn = earn(book, monthStart, monthEnd);
+  const serviceLeft = book.odo.lastService + book.odo.interval - book.odo.current;
 
   return (
-    <main className="shell">
+    <div className="shell">
       <header className="top">
         <div>
           <p className="mark">Автоинструктор PRO</p>
-          <p className="muted">{syncing ? "Синхронизация…" : longDay(day)}</p>
+          <h2>{longDay(today())}</h2>
+          <p className="muted">{status}</p>
         </div>
-        <div className="top-side">{account}</div>
-      </header>
-      {notice ? (
-        <p className="muted">
-          {notice}{" "}
-          <button type="button" className="btn" onClick={() => setNotice(null)}>
-            Скрыть
+        <div className="top-side">
+          <button type="button" className="icon-btn" onClick={toggleTheme} aria-label={dark ? "Включить светлую тему" : "Включить тёмную тему"}>
+            {dark ? <Sun size={18} /> : <Moon size={18} />}
           </button>
-        </p>
-      ) : null}
+          <UserButton />
+          {!isPending && !user && <Link to="/login" className="btn">Войти</Link>}
+        </div>
+      </header>
 
-      {tab === "day" ? (
-        <DayTab
-          book={book}
-          day={day}
-          setDay={setDay}
-          onOpenLesson={openLesson}
-          onFill={() => setSheet({ kind: "fill" })}
-        />
-      ) : null}
-      {tab === "students" ? (
+      <section className="stats" aria-label="Показатели">
+        <button type="button" onClick={() => setTab("money")}><b>{rub(week.inc)}</b><span>за неделю</span></button>
+        <button type="button" onClick={() => { setDay(today()); setTab("day"); }}><b>{todayLessons.length}</b><span>сегодня</span></button>
+        <button type="button" onClick={() => setTab("more")}><b>{book.odo.current.toLocaleString("ru-RU")}</b><span>км пробега</span></button>
+      </section>
+
+      {tab === "home" && (
         <section className="stack">
-          <div className="top">
-            <h2>Ученики</h2>
-            <button type="button" className="btn primary" onClick={() => setSheet(blankStudent())}>
-              Ученик
-            </button>
-          </div>
-          <label className="check">
-            <input type="checkbox" checked={showArchived} onChange={(event) => setShowArchived(event.target.checked)} />
-            Показать архив
-          </label>
-          <div className="panel">
-            {visibleStudents.length === 0 ? <p className="muted">Пока нет учеников.</p> : null}
-            {visibleStudents.map((student) => {
-              const info = studentInfo(book, student);
+          {(away > 0 || mute > 0) && (
+            <p className="note">
+              {away > 0 ? `Не ходят: ${away}. ` : ""}
+              {mute > 0 ? `Не отвечают: ${mute}.` : ""}
+            </p>
+          )}
+          <article className="panel">
+            <h3>Сегодня</h3>
+            {todayLessons.length === 0 && <p className="muted">Занятий нет. Откройте график и нажмите свободный час.</p>}
+            {todayLessons.map((lesson) => {
+              const student = book.students.find((s) => s.id === lesson.sid);
               return (
-                <div key={student.id}>
-                  <button type="button" className="row-btn" onClick={() => setSheet(studentSheet(student))}>
-                    {student.name}
-                    <span style={{ marginLeft: "auto" }}>
-                      {student.arch ? "архив" : info.fin ? "курс закрыт" : `осталось ${info.left}`}
-                    </span>
-                  </button>
-                  <div className="tags">
-                    {student.vip ? <span>VIP</span> : null}
-                    {info.low ? <span>мало занятий</span> : null}
-                    {info.away ? <span>давно не был</span> : null}
-                    {info.card ? <span>нет карточки</span> : null}
-                    {info.th ? <span>теория</span> : null}
-                  </div>
-                </div>
+                <button key={lesson.id} type="button" className="row-btn" onClick={() => openLesson(lesson)}>
+                  <b>{lesson.dt.slice(11, 16)}</b>
+                  <span>{student?.name ?? "Ученик"} · {lesson.route ? "ГИБДД" : lesson.dur === 90 ? "1,5 ч" : "1 ч"}</span>
+                </button>
+              );
+            })}
+          </article>
+          <article className="panel">
+            <h3>Нужно внимание</h3>
+            {ranked.filter((x) => x.i.away || x.i.mute || x.i.card || x.i.low).slice(0, 5).map(({ s, i }) => (
+              <p key={s.id} className="line"><b>{s.name}</b> {i.card ? "сдать карту" : i.away ? `не записан ${i.days} дн.` : i.mute ? "не отвечает" : `осталось ${i.left}`}</p>
+            ))}
+            {ranked.every((x) => !x.i.away && !x.i.mute && !x.i.card && !x.i.low) && <p className="muted">Срочного ничего нет.</p>}
+          </article>
+        </section>
+      )}
+
+      {tab === "day" && (
+        <section className="stack">
+          <div className="row">
+            <button type="button" className="btn" onClick={() => setDay(addDays(day, -1))}>Назад</button>
+            <div className="day">
+              <b>{longDay(day)}</b>
+              <input type="date" value={day} onChange={(e) => e.target.value && setDay(e.target.value)} />
+            </div>
+            <button type="button" className="btn" onClick={() => setDay(addDays(day, 1))}>Вперёд</button>
+          </div>
+          <div className="strip">
+            {[-2, -1, 0, 1, 2].map((shift) => {
+              const date = addDays(day, shift);
+              const count = book.lessons.some((l) => l.dt.startsWith(date) && l.s !== "cancel");
+              return (
+                <button key={date} type="button" className={`${shift === 0 ? "on" : ""} ${weekday(date) % 6 === 0 ? "we" : ""}`} onClick={() => setDay(date)}>
+                  <small>{new Date(date + "T12:00:00").toLocaleDateString("ru-RU", { weekday: "short" })}</small>
+                  <b>{Number(date.slice(8))}</b>
+                  {count && <i />}
+                </button>
+              );
+            })}
+          </div>
+          <article className="panel">
+            <h3>Автозаполнение</h3>
+            <p className="muted">Верхнее правило сильнее. Уже стоящие записи не двигаются.</p>
+            <ol className="priorities">
+              {fillOrder.map((key, index) => (
+                <li key={key}>
+                  <span>{index + 1}. {FILL_LABEL[key]}</span>
+                  <button type="button" className="btn" disabled={index === 0} onClick={() => movePriority(index, -1)}>Выше</button>
+                  <button type="button" className="btn" disabled={index === fillOrder.length - 1} onClick={() => movePriority(index, 1)}>Ниже</button>
+                </li>
+              ))}
+            </ol>
+            <div className="row">
+              <label>С
+                <input type="time" value={fillFrom} onChange={(e) => setFillFrom(e.target.value)} />
+              </label>
+              <label>До
+                <input type="time" value={fillUntil} onChange={(e) => setFillUntil(e.target.value)} />
+              </label>
+            </div>
+            <label className="check">
+              <input type="checkbox" checked={fillWeekends} onChange={(e) => setFillWeekends(e.target.checked)} />
+              Ставить и в выходные
+            </label>
+            <div className="row wrap">
+              <button type="button" className="btn primary" onClick={() => runFill("day")}> Заполнить этот день</button>
+              <button type="button" className="btn" onClick={() => runFill("week")}> Заполнить неделю</button>
+            </div>
+            {fillNote && <p className="muted">{fillNote}</p>}
+          </article>
+          <div className="timeline">
+            {SLOTS.filter((_, i) => i % 2 === 0).map((mins) => (
+              <button key={mins} type="button" className="slot" style={{ top: ((mins - 420) / 30) * 28 }} onClick={() => openNew(hm(mins))}>
+                <span>{hm(mins)}</span>
+              </button>
+            ))}
+            {dayLessons.map((lesson) => {
+              const start = toMins(lesson.dt.slice(11, 16));
+              const student = book.students.find((s) => s.id === lesson.sid);
+              return (
+                <button
+                  key={lesson.id}
+                  type="button"
+                  className={`block ${lesson.route ? "route" : ""} ${lesson.s}`}
+                  style={{ top: ((start - 420) / 30) * 28, height: Math.max(28, (lesson.dur / 30) * 28 - 4) }}
+                  onClick={() => openLesson(lesson)}
+                >
+                  <b>{lesson.dt.slice(11, 16)}–{hm(start + lesson.dur)}</b>
+                  <span>{student?.name ?? "—"}{lesson.route ? " · ГИБДД" : ""}</span>
+                </button>
               );
             })}
           </div>
         </section>
-      ) : null}
-      {tab === "money" ? <MoneyTab book={book} commit={commit} onAdd={(bucket) => setSheet({ kind: "money", bucket, d: today(), sum: "", note: "", t: "pet", l: "" })} /> : null}
-      {tab === "odo" ? <OdoTab book={book} commit={commit} /> : null}
-      {tab === "more" ? (
-        <MoreTab
-          book={book}
-          commit={commit}
-          sync={sync}
-          signedInLabel={user?.displayName ?? user?.primaryEmail ?? ""}
-          authOn={authEnabled}
-          pending={isPending}
-          onLogout={() => void logout()}
-          onFill={() => setSheet({ kind: "fill" })}
-        />
-      ) : null}
+      )}
 
-      <nav className="tabs">
-        {(
-          [
-            ["day", "День"],
-            ["students", "Ученики"],
-            ["money", "Доход"],
-            ["odo", "Пробег"],
-            ["more", "Ещё"],
-          ] as const
-        ).map(([id, label]) => (
-          <button key={id} type="button" className={tab === id ? "on" : ""} onClick={() => setTab(id)}>
-            {label}
-          </button>
-        ))}
-      </nav>
-
-      {sheet?.kind === "lesson" ? (
-        <Editor title={sheet.id ? "Занятие" : "Новое занятие"} onClose={() => setSheet(null)}>
-          <label>
-            Ученик
-            <select value={sheet.sid} onChange={(event) => setSheet({ ...sheet, sid: event.target.value })}>
-              <option value="">Выберите</option>
-              {book.students.filter((student) => !student.arch || student.id === sheet.sid).map((student) => (
-                <option key={student.id} value={student.id}>
-                  {student.name}
-                </option>
-              ))}
-            </select>
-          </label>
-          <label>
-            Дата
-            <input type="date" value={sheet.date} onChange={(event) => setSheet({ ...sheet, date: event.target.value })} />
-          </label>
-          <label>
-            Начало
-            <input type="time" value={sheet.time} min="07:00" max="19:30" onChange={(event) => setSheet({ ...sheet, time: event.target.value })} />
-          </label>
-          <label>
-            Минуты
-            <input inputMode="numeric" value={sheet.dur} onChange={(event) => setSheet({ ...sheet, dur: event.target.value })} />
-          </label>
-          <label className="check">
-            <input type="checkbox" checked={sheet.route} onChange={(event) => setSheet({ ...sheet, route: event.target.checked })} />
-            Маршрут
-          </label>
-          <div className="chips">
-            {(Object.keys(STATUS_LABEL) as LessonStatus[]).map((status) => (
-              <button key={status} type="button" className={sheet.s === status ? "on" : ""} onClick={() => setSheet({ ...sheet, s: status })}>
-                {STATUS_LABEL[status]}
-              </button>
-            ))}
-          </div>
-          <button type="button" className="btn primary" onClick={() => saveLesson(sheet)}>
-            Сохранить
-          </button>
-          {sheet.id ? (
-            <button
-              type="button"
-              className="btn danger"
-              onClick={() => {
-                const id = sheet.id;
-                commit((current) => ({ ...current, lessons: current.lessons.filter((lesson) => lesson.id !== id) }));
-                setSheet(null);
-              }}
-            >
-              Удалить
-            </button>
-          ) : null}
-        </Editor>
-      ) : null}
-
-      {sheet?.kind === "student" ? (
-        <Editor title={sheet.id ? "Ученик" : "Новый ученик"} onClose={() => setSheet(null)}>
-          <label>
-            Имя
-            <input value={sheet.name} onChange={(event) => setSheet({ ...sheet, name: event.target.value })} />
-          </label>
-          <label>
-            Телефон
-            <input type="tel" value={sheet.phone} onChange={(event) => setSheet({ ...sheet, phone: event.target.value })} />
-          </label>
-          <div className="row">
-            <label>
-              Занятий в пакете
-              <input inputMode="numeric" value={sheet.pkg} onChange={(event) => setSheet({ ...sheet, pkg: event.target.value })} />
-            </label>
-            <label>
-              Длительность
-              <select value={sheet.dur} onChange={(event) => setSheet({ ...sheet, dur: event.target.value === "90" ? "90" : "60" })}>
-                <option value="60">60 мин</option>
-                <option value="90">90 мин</option>
-              </select>
-            </label>
-          </div>
-          <label className="check">
-            <input type="checkbox" checked={sheet.vip} onChange={(event) => setSheet({ ...sheet, vip: event.target.checked })} />
-            VIP
-          </label>
-          <label>
-            Теория
-            <select value={sheet.th} onChange={(event) => setSheet({ ...sheet, th: event.target.value as Theory })}>
-              {(Object.keys(THEORY) as Theory[]).map((key) => (
-                <option key={key || "empty"} value={key}>
-                  {THEORY[key]}
-                </option>
-              ))}
-            </select>
-          </label>
-          <label>
-            Дата теории
-            <input type="date" value={sheet.thd.slice(0, 10)} onChange={(event) => setSheet({ ...sheet, thd: event.target.value })} />
-          </label>
-          <label>
-            Карточка
-            <input value={sheet.card} onChange={(event) => setSheet({ ...sheet, card: event.target.value })} />
-          </label>
-          <label>
-            Пропуски
-            <input inputMode="numeric" value={sheet.miss} onChange={(event) => setSheet({ ...sheet, miss: event.target.value })} />
-          </label>
-          <label>
-            Попытка
-            <input value={sheet.try} onChange={(event) => setSheet({ ...sheet, try: event.target.value })} />
-          </label>
-          <label>
-            Заметка
-            <textarea value={sheet.note} onChange={(event) => setSheet({ ...sheet, note: event.target.value })} />
-          </label>
-          <button type="button" className="btn primary" onClick={() => saveStudent(sheet)}>
-            Сохранить
-          </button>
-          {sheet.id ? (
-            <button
-              type="button"
-              className="btn"
-              onClick={() => {
-                const id = sheet.id;
-                commit((current) => ({
-                  ...current,
-                  students: current.students.map((student) => (student.id === id ? { ...student, arch: !student.arch } : student)),
-                }));
-                setSheet(null);
-              }}
-            >
-              {book.students.find((student) => student.id === sheet.id)?.arch ? "Вернуть из архива" : "В архив"}
-            </button>
-          ) : null}
-        </Editor>
-      ) : null}
-
-      {sheet?.kind === "money" ? (
-        <Editor
-          title={sheet.bucket === "fuel" ? "Бензин" : sheet.bucket === "wash" ? "Мойка" : "Дополнительно"}
-          onClose={() => setSheet(null)}
-        >
-          <label>
-            Дата
-            <input type="date" value={sheet.d} onChange={(event) => setSheet({ ...sheet, d: event.target.value })} />
-          </label>
-          <label>
-            Сумма, ₽
-            <input inputMode="decimal" value={sheet.sum} onChange={(event) => setSheet({ ...sheet, sum: event.target.value })} />
-          </label>
-          {sheet.bucket === "fuel" ? (
-            <>
-              <label>
-                Топливо
-                <select value={sheet.t} onChange={(event) => setSheet({ ...sheet, t: event.target.value === "gas" ? "gas" : "pet" })}>
-                  <option value="pet">Бензин</option>
-                  <option value="gas">Газ</option>
+      {tab === "people" && (
+        <section className="stack">
+          <article className="panel">
+            <h3>{editing ? "Изменить ученика" : "Новый ученик"}</h3>
+            <input value={draft.name} placeholder="Имя" onChange={(e) => setDraft({ ...draft, name: e.target.value })} />
+            <input value={draft.phone} placeholder="Телефон" inputMode="tel" onChange={(e) => setDraft({ ...draft, phone: e.target.value })} />
+            <textarea value={draft.note} placeholder="Примечание" rows={3} onChange={(e) => setDraft({ ...draft, note: e.target.value })} />
+            <div className="row">
+              <label>Пакет<input value={draft.pkg} inputMode="numeric" onChange={(e) => setDraft({ ...draft, pkg: e.target.value })} /></label>
+              <label>Длина
+                <select value={draft.dur} onChange={(e) => setDraft({ ...draft, dur: e.target.value })}>
+                  <option value="60">1 час</option>
+                  <option value="90">1,5 часа</option>
                 </select>
               </label>
-              <label>
-                Литры
-                <input inputMode="decimal" value={sheet.l} onChange={(event) => setSheet({ ...sheet, l: event.target.value })} />
-              </label>
-            </>
-          ) : null}
-          <label>
-            Заметка
-            <input value={sheet.note} onChange={(event) => setSheet({ ...sheet, note: event.target.value })} />
-          </label>
-          <button type="button" className="btn primary" onClick={() => saveMoney(sheet)}>
-            Добавить
-          </button>
-        </Editor>
-      ) : null}
-
-      {sheet?.kind === "fill" ? (
-        <Editor title="Автозаполнение" onClose={() => setSheet(null)}>
-          <p className="muted">Свободные окна с 7:00 до 20:00 на 7 дней, начиная с {shortDate(day)}. Одно занятие ученику в день.</p>
-          <div className="row">
-            <label>
-              С
-              <input
-                type="time"
-                value={book.fill.from}
-                onChange={(event) => {
-                  const from = event.target.value;
-                  if (!/^\d{2}:\d{2}$/.test(from)) return;
-                  commit((current) => ({ ...current, fill: { ...current.fill, from } }));
-                }}
-              />
-            </label>
-            <label>
-              До
-              <input
-                type="time"
-                value={book.fill.until}
-                onChange={(event) => {
-                  const until = event.target.value;
-                  if (!/^\d{2}:\d{2}$/.test(until)) return;
-                  commit((current) => ({ ...current, fill: { ...current.fill, until } }));
-                }}
-              />
-            </label>
-          </div>
-          <label className="check">
-            <input
-              type="checkbox"
-              checked={book.fill.weekends}
-              onChange={(event) => commit((current) => ({ ...current, fill: { ...current.fill, weekends: event.target.checked } }))}
-            />
-            Включая выходные
-          </label>
-          <ol className="priorities">
-            {book.fill.order.map((key, index) => (
-              <li key={key}>
-                <button type="button" className="icon-btn" disabled={index === 0} onClick={() => commit((current) => ({ ...current, fill: { ...current.fill, order: moveOrder(current.fill.order, index, -1) } }))}>
-                  ↑
-                </button>
-                <span>{FILL_LABEL[key]}</span>
-                <button
-                  type="button"
-                  className="icon-btn"
-                  disabled={index === book.fill.order.length - 1}
-                  onClick={() => commit((current) => ({ ...current, fill: { ...current.fill, order: moveOrder(current.fill.order, index, 1) } }))}
-                >
-                  ↓
-                </button>
-              </li>
+            </div>
+            <label className="check"><input type="checkbox" checked={draft.vip} onChange={(e) => setDraft({ ...draft, vip: e.target.checked })} /> VIP</label>
+            {error && tab === "people" && <p className="bad">{error}</p>}
+            <button type="button" className="btn primary" onClick={saveStudent}>Сохранить</button>
+          </article>
+          <div className="chips">
+            {([["all", "Все"], ["away", "Не ходят"], ["mute", "Не отвечают"], ["low", "Мало занятий"]] as const).map(([id, label]) => (
+              <button key={id} type="button" className={filter === id ? "on" : ""} onClick={() => setFilter(id)}>{label}</button>
             ))}
-          </ol>
-          <button type="button" className="btn primary" onClick={applyFill}>
-            Заполнить
-          </button>
-        </Editor>
-      ) : null}
-    </main>
-  );
-}
-
-function DayTab({
-  book,
-  day,
-  setDay,
-  onOpenLesson,
-  onFill,
-}: {
-  book: Book;
-  day: string;
-  setDay: (day: string) => void;
-  onOpenLesson: (lesson?: Lesson, time?: string) => void;
-  onFill: () => void;
-}) {
-  const start = weekStart(day);
-  const days = Array.from({ length: 7 }, (_, index) => addDays(start, index));
-  const dayLessons = book.lessons.filter((lesson) => lesson.dt.startsWith(day) && lesson.s !== "cancel");
-  const earned = earn(book, day, addDays(day, 1));
-  const attention = book.students.filter((student) => {
-    if (student.arch) return false;
-    const info = studentInfo(book, student);
-    return info.low || info.away || info.card || info.th;
-  }).length;
-  const outside = dayLessons.filter((lesson) => {
-    const startMin = toMins(lesson.dt.slice(11, 16));
-    return startMin < DAY_START || startMin >= 20 * 60;
-  });
-
-  return (
-    <section className="stack">
-      <div className="row">
-        <button type="button" className="icon-btn" onClick={() => setDay(addDays(day, -7))} aria-label="Предыдущая неделя">
-          ‹
-        </button>
-        <button type="button" className="btn" onClick={() => setDay(today())}>
-          Сегодня
-        </button>
-        <button type="button" className="icon-btn" onClick={() => setDay(addDays(day, 7))} aria-label="Следующая неделя">
-          ›
-        </button>
-      </div>
-      <div className="strip">
-        {days.map((iso) => {
-          const count = book.lessons.filter((lesson) => lesson.s !== "cancel" && lesson.dt.startsWith(iso)).length;
-          const weekend = weekday(iso) === 0 || weekday(iso) === 6;
-          return (
-            <button key={iso} type="button" className={`${weekend ? "we" : ""} ${iso === day ? "on" : ""}`} onClick={() => setDay(iso)}>
-              <small>{shortDate(iso)}</small>
-              <b>{WEEKDAYS[weekday(iso)]}</b>
-              <i style={{ visibility: count > 0 ? "visible" : "hidden" }} />
-            </button>
-          );
-        })}
-      </div>
-      <div className="stats">
-        <button type="button">
-          <b>{dayLessons.length}</b>
-          <span>занятия</span>
-        </button>
-        <button type="button">
-          <b>{earned.nl}</b>
-          <span>проведено</span>
-        </button>
-        <button type="button">
-          <b>{rub(earned.les)}</b>
-          <span>доход</span>
-        </button>
-        <button type="button" className={attention > 0 ? "warn" : ""}>
-          <b>{attention}</b>
-          <span>внимание</span>
-        </button>
-      </div>
-      <div className="row wrap">
-        <button type="button" className="btn primary" onClick={() => onOpenLesson(undefined, "09:00")}>
-          Занятие
-        </button>
-        <button type="button" className="btn" onClick={onFill}>
-          Автозаполнение
-        </button>
-      </div>
-      <div className="timeline">
-        {HOURS.map((hour, index) => (
-          <button key={hour} type="button" className="slot" style={{ top: index * HOUR_PX }} onClick={() => onOpenLesson(undefined, hm(hour * 60))}>
-            <span>{hm(hour * 60)}</span>
-          </button>
-        ))}
-        {dayLessons.map((lesson) => {
-          const startMin = toMins(lesson.dt.slice(11, 16));
-          if (startMin < DAY_START || startMin >= 20 * 60) return null;
-          const statusClass = lesson.s === "done" ? " done" : lesson.s === "noshow" ? " noshow" : "";
-          return (
-            <button
-              key={lesson.id}
-              type="button"
-              className={`block${lesson.route ? " route" : ""}${statusClass}`}
-              style={{ top: ((startMin - DAY_START) / 60) * HOUR_PX, height: (lesson.dur / 60) * HOUR_PX }}
-              onClick={() => onOpenLesson(lesson)}
-            >
-              <b>{nameOf(book, lesson.sid)}</b>
-              <span>
-                {lesson.dt.slice(11, 16)} · {lesson.dur} мин
-              </span>
-            </button>
-          );
-        })}
-      </div>
-      {outside.length > 0 ? (
-        <div className="panel">
-          <p className="muted">Вне графика 7:00–20:00</p>
-          {outside.map((lesson) => (
-            <button key={lesson.id} type="button" className="row-btn" onClick={() => onOpenLesson(lesson)}>
-              {nameOf(book, lesson.sid)}
-              <span>{lesson.dt.slice(11, 16)}</span>
-            </button>
-          ))}
-        </div>
-      ) : null}
-    </section>
-  );
-}
-
-function MoneyTab({
-  book,
-  commit,
-  onAdd,
-}: {
-  book: Book;
-  commit: (update: (book: Book) => Book) => void;
-  onAdd: (bucket: MoneyBucket) => void;
-}) {
-  const now = new Date();
-  const start = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, "0")}-01`;
-  const nextMonth = now.getMonth() === 11 ? 0 : now.getMonth() + 1;
-  const nextYear = now.getMonth() === 11 ? now.getFullYear() + 1 : now.getFullYear();
-  const end = `${nextYear}-${String(nextMonth + 1).padStart(2, "0")}-01`;
-  const month = earn(book, start, end);
-  const plan = planMonth(book);
-  const rows = [
-    ...book.extra.map((row) => ({ ...row, bucket: "extra" as const, label: "Дополнительно" })),
-    ...book.fuel.map((row) => ({ ...row, bucket: "fuel" as const, label: row.t === "gas" ? "Газ" : "Бензин" })),
-    ...book.wash.map((row) => ({ ...row, bucket: "wash" as const, label: "Мойка" })),
-  ].sort((a, b) => b.d.localeCompare(a.d)).slice(0, 12);
-
-  return (
-    <section className="stack">
-      <article className="hero">
-        <p className="eyebrow">{now.toLocaleDateString("ru-RU", { month: "long" })}</p>
-        <h2>{rub(month.net)}</h2>
-        <p>чистыми</p>
-      </article>
-      <div className="panel stack">
-        <p className="kv"><span>Занятия</span><b>{rub(month.les)}</b></p>
-        <p className="kv"><span>Дополнительно</span><b>{rub(month.exs)}</b></p>
-        <p className="kv"><span>Бензин</span><b>{rub(month.fus)}</b></p>
-        <p className="kv"><span>Мойка</span><b>{rub(month.wa)}</b></p>
-        <p className="kv total"><span>Итого</span><b>{rub(month.inc)}</b></p>
-        <div className="bar" aria-hidden="true"><i style={{ width: `${plan.pct}%` }} /></div>
-        <p className="muted">
-          План {rub(book.planner.target)} · осталось {rub(plan.remain)} · {plan.daily.toFixed(1)} занятия в день
-        </p>
-      </div>
-      <label>
-        Ставка за занятие, ₽
-        <input
-          inputMode="numeric"
-          defaultValue={book.rate}
-          key={book.rate}
-          onBlur={(event) => {
-            const rate = Number(event.target.value);
-            if (!Number.isFinite(rate) || rate < 1) return;
-            commit((current) => ({ ...current, rate }));
-          }}
-        />
-      </label>
-      <label>
-        Цель на месяц, ₽
-        <input
-          inputMode="numeric"
-          defaultValue={book.planner.target}
-          key={book.planner.target}
-          onBlur={(event) => {
-            const target = Number(event.target.value);
-            if (!Number.isFinite(target) || target < 0) return;
-            commit((current) => ({ ...current, planner: { ...current.planner, target } }));
-          }}
-        />
-      </label>
-      <div className="row wrap">
-        <button type="button" className="btn" onClick={() => onAdd("extra")}>Доход</button>
-        <button type="button" className="btn" onClick={() => onAdd("fuel")}>Бензин</button>
-        <button type="button" className="btn" onClick={() => onAdd("wash")}>Мойка</button>
-      </div>
-      <div className="panel">
-        {rows.length === 0 ? <p className="muted">Пока нет записей.</p> : null}
-        {rows.map((row) => (
-          <div key={row.id} className="row-btn">
-            <span>
-              {row.label} · {row.d}
-              {row.note ? ` · ${row.note}` : ""}
-            </span>
-            <b>{rub(row.sum)}</b>
-            <button
-              type="button"
-              className="icon-btn"
-              aria-label="Удалить"
-              onClick={() => commit((current) => ({
-                ...current,
-                [row.bucket]: current[row.bucket].filter((item) => item.id !== row.id),
-              }))}
-            >
-              ×
-            </button>
           </div>
-        ))}
-      </div>
-    </section>
-  );
-}
+          {ranked.filter(({ i }) => filter === "all" || (filter === "away" && i.away) || (filter === "mute" && i.mute) || (filter === "low" && (i.low || i.fin))).map(({ s, i }) => (
+            <article key={s.id} className="panel">
+              <h3>{s.name}{s.vip ? " · VIP" : ""}</h3>
+              <p className="muted">{s.phone || "без телефона"} · {s.dur === 90 ? "1,5 ч" : "1 ч"} · проведено {i.n} из {s.pkg}</p>
+              <p className="tags">
+                {i.away && <span>не записан {i.days} дн.</span>}
+                {i.mute && <span>не отвечает</span>}
+                {i.card && <span>сдать карту</span>}
+                {i.th && <span>спросить теорию</span>}
+                {i.low && <span>осталось {i.left}</span>}
+              </p>
+              {s.note && <p>{s.note}</p>}
+              <div className="row wrap">
+                {s.phone && <a className="btn" href={tel(s.phone)}><Phone size={16} /> Звонок</a>}
+                {s.phone && <a className="btn" href={sms(s.phone, "Здравствуйте! Когда вам удобно продолжить занятия?")}>SMS</a>}
+                <button type="button" className="btn" onClick={() => commit({ ...book, students: book.students.map((x) => x.id === s.id ? { ...x, miss: x.miss + 1, try: new Date().toISOString() } : x) })}>Не дозвонился</button>
+                {i.mute && <button type="button" className="btn" onClick={() => commit({ ...book, students: book.students.map((x) => x.id === s.id ? { ...x, miss: 0 } : x) })}>Ответил</button>}
+                {i.card && <button type="button" className="btn primary" onClick={() => commit({ ...book, students: book.students.map((x) => x.id === s.id ? { ...x, card: today() } : x) })}>Карта сдана</button>}
+                <button type="button" className="btn" onClick={() => { setEditing(s.id); setDraft({ name: s.name, phone: s.phone, pkg: String(s.pkg), dur: String(s.dur), vip: s.vip, note: s.note }); setError(""); }}>Примечание</button>
+              </div>
+              {i.fin && (
+                <div className="chips">
+                  {(Object.keys(THEORY) as Theory[]).filter(Boolean).map((key) => (
+                    <button key={key} type="button" className={s.th === key ? "on" : ""} onClick={() => commit({ ...book, students: book.students.map((x) => x.id === s.id ? { ...x, th: key, thd: new Date().toISOString() } : x) })}>{THEORY[key]}</button>
+                  ))}
+                </div>
+              )}
+            </article>
+          ))}
+        </section>
+      )}
 
-function OdoTab({ book, commit }: { book: Book; commit: (update: (book: Book) => Book) => void }) {
-  const [reading, setReading] = useState("");
-  const since = book.odo.current - book.odo.lastService;
-  const left = book.odo.interval - since;
-  return (
-    <section className="stack">
-      <article className="hero">
-        <p className="eyebrow">Одометр</p>
-        <h2>{book.odo.current.toLocaleString("ru-RU")} км</h2>
-        <p>{left <= 0 ? "Пора на ТО" : `до ТО ${Math.max(0, left).toLocaleString("ru-RU")} км`}</p>
-      </article>
-      <label>
-        Новый пробег, км
-        <input inputMode="numeric" value={reading} onChange={(event) => setReading(event.target.value)} />
-      </label>
-      <div className="row wrap">
-        <button
-          type="button"
-          className="btn primary"
-          onClick={() => {
-            const km = Number(reading);
-            if (!Number.isFinite(km) || km < 0) return;
-            commit((current) => ({
-              ...current,
-              odo: {
-                ...current.odo,
-                current: km,
-                logs: [{ date: today(), km, delta: km - current.odo.current }, ...current.odo.logs].slice(0, 80),
-              },
-            }));
-            setReading("");
-          }}
-        >
-          Записать
-        </button>
-        <button
-          type="button"
-          className="btn"
-          onClick={() => commit((current) => ({ ...current, odo: { ...current.odo, lastService: current.odo.current } }))}
-        >
-          ТО сделано
-        </button>
-      </div>
-      <label>
-        Интервал ТО, км
-        <input
-          inputMode="numeric"
-          defaultValue={book.odo.interval}
-          key={book.odo.interval}
-          onBlur={(event) => {
-            const interval = Number(event.target.value);
-            if (!Number.isFinite(interval) || interval < 1000) return;
-            commit((current) => ({ ...current, odo: { ...current.odo, interval } }));
-          }}
-        />
-      </label>
-      <div className="panel">
-        {book.odo.logs.length === 0 ? <p className="muted">Журнал пробега пуст.</p> : null}
-        {book.odo.logs.slice(0, 8).map((log, index) => (
-          <p key={`${log.date}-${index}`} className="kv">
-            <span>{log.date}</span>
-            <b>
-              {log.km.toLocaleString("ru-RU")} км ({log.delta >= 0 ? "+" : ""}
-              {log.delta.toLocaleString("ru-RU")})
-            </b>
-          </p>
-        ))}
-      </div>
-    </section>
-  );
-}
+      {tab === "money" && (
+        <section className="stack">
+          <article className="panel">
+            <h3>Неделя {shortDate(weekStart(today()))}</h3>
+            <p className="kv"><span>Занятия {week.nl} × {rub(book.rate)}</span><b>{rub(week.les)}</b></p>
+            <p className="kv"><span>Допзанятия</span><b>{rub(week.exs)}</b></p>
+            <p className="kv"><span>Топливо</span><b>−{rub(week.fus)}</b></p>
+            <p className="kv"><span>Мойка</span><b>−{rub(week.wa)}</b></p>
+            <p className="kv total"><span>Чистыми</span><b>{rub(week.net)}</b></p>
+          </article>
+          <article className="panel">
+            <h3>Месяц</h3>
+            <p className="kv total"><span>Доход</span><b>{rub(monthEarn.inc)}</b></p>
+            <p className="muted">До цели осталось {rub(plan.remain)} · {Math.round(plan.pct)}%</p>
+            <div className="bar"><i style={{ width: `${plan.pct}%` }} /></div>
+          </article>
+          <article className="panel">
+            <h3>Калькулятор</h3>
+            <label>Желаемый доход, ₽<input type="number" value={book.planner.target} onChange={(e) => commit({ ...book, planner: { ...book.planner, target: Number(e.target.value) || 0 } })} /></label>
+            <label>Налог, %<input type="number" value={book.planner.tax} onChange={(e) => commit({ ...book, planner: { ...book.planner, tax: Number(e.target.value) || 0 } })} /></label>
+            <label>Топливо в месяц, ₽<input type="number" value={book.planner.fuel} onChange={(e) => commit({ ...book, planner: { ...book.planner, fuel: Number(e.target.value) || 0 } })} /></label>
+            <label>Доп. доход, ₽<input type="number" value={book.planner.extra} onChange={(e) => commit({ ...book, planner: { ...book.planner, extra: Number(e.target.value) || 0 } })} /></label>
+            <p>Нужно {plan.lessons} занятий, {plan.hours.toLocaleString("ru-RU")} ч, около {plan.students} учеников. В рабочий день примерно {plan.daily.toLocaleString("ru-RU", { maximumFractionDigits: 1 })} занятия.</p>
+          </article>
+          <MoneyForm title="Допзанятие" presets={[1500, 2000]} onAdd={(sum) => commit({ ...book, extra: [...book.extra, { id: crypto.randomUUID(), d: today(), sum }] })} />
+          <MoneyForm title="Заправка" fuel onAdd={(sum, kind) => commit({ ...book, fuel: [...book.fuel, { id: crypto.randomUUID(), d: today(), sum, t: kind }] })} />
+          <MoneyForm title="Мойка" onAdd={(sum) => commit({ ...book, wash: [...book.wash, { id: crypto.randomUUID(), d: today(), sum }] })} />
+          <article className="panel">
+            <h3><Car size={16} /> Пробег и ТО</h3>
+            <p className={serviceLeft <= 0 ? "bad" : "muted"}>{serviceLeft <= 0 ? "Пора на ТО" : `До ТО около ${serviceLeft.toLocaleString("ru-RU")} км`}</p>
+            <label>Текущий пробег<input type="number" value={book.odo.current} onChange={(e) => commit({ ...book, odo: { ...book.odo, current: Number(e.target.value) || 0 } })} /></label>
+            <label>Пробег последнего ТО<input type="number" value={book.odo.lastService} onChange={(e) => commit({ ...book, odo: { ...book.odo, lastService: Number(e.target.value) || 0 } })} /></label>
+            <button type="button" className="btn" onClick={() => commit({ ...book, odo: { ...book.odo, lastService: book.odo.current, logs: [...book.odo.logs, { date: today(), km: book.odo.current, delta: 0 }] } })}>Отметить ТО сейчас</button>
+          </article>
+        </section>
+      )}
 
-function MoreTab({
-  book,
-  commit,
-  sync,
-  signedInLabel,
-  authOn,
-  pending,
-  onLogout,
-  onFill,
-}: {
-  book: Book;
-  commit: (update: (book: Book) => Book) => void;
-  sync: boolean;
-  signedInLabel: string;
-  authOn: boolean;
-  pending: boolean;
-  onLogout: () => void;
-  onFill: () => void;
-}) {
-  return (
-    <section className="stack">
-      <section className="panel stack">
-        <h3>Аккаунт</h3>
-        {pending ? <p className="muted">Проверяем вход…</p> : null}
-        {sync ? (
-          <>
-            <p>{signedInLabel || "Вы вошли"}</p>
-            <p className="muted">Книга хранится в базе и на этом телефоне. Выход стирает копию на этом телефоне.</p>
-            <button type="button" className="btn danger" onClick={onLogout}>
-              Выйти
+      {tab === "more" && (
+        <section className="stack">
+          <article className="panel">
+            <h3>Ставка</h3>
+            <label>Занятие, ₽<input type="number" value={book.rate} onChange={(e) => commit({ ...book, rate: Number(e.target.value) || 666 })} /></label>
+            <label>Маршрут в будни, мин<input type="number" value={book.rw} onChange={(e) => commit({ ...book, rw: Number(e.target.value) || 180 })} /></label>
+            <label>Маршрут в выходные, мин<input type="number" value={book.rh} onChange={(e) => commit({ ...book, rh: Number(e.target.value) || 120 })} /></label>
+          </article>
+          <article className="panel">
+            <h3>Напоминания</h3>
+            <p className="muted">За час до занятия и когда до ТО меньше 500 км. Работает, пока кабинет открыт. Push через OneSignal включается ключом.</p>
+            <button type="button" className="btn primary" onClick={() => void askReminders()}>Включить напоминания</button>
+            <p className="muted">{pushAppEnabled() ? "OneSignal подключён." : "OneSignal: добавьте VITE_ONESIGNAL_APP_ID."}</p>
+            <p className="muted">{sentryEnabled() ? "Ошибки уходят в Sentry." : "Sentry: добавьте VITE_SENTRY_DSN."}</p>
+          </article>
+          <article className="panel">
+            <h3>Поделиться и почта</h3>
+            <button type="button" className="btn primary" onClick={() => { const url = location.href; if (navigator.share) void navigator.share({ title: "Автоинструктор PRO", url }); else void navigator.clipboard.writeText(url); }}>Отправить ссылку</button>
+            <a className="btn" href="mailto:angelnik8888@gmail.com?subject=Автоинструктор%20PRO">Написать пожелание</a>
+          </article>
+          <article className="panel">
+            <h3>Копия данных</h3>
+            <textarea value={backup} rows={4} onChange={(e) => setBackup(e.target.value)} placeholder="Сюда вставляется копия" />
+            <div className="row">
+              <button type="button" className="btn" onClick={() => setBackup(JSON.stringify(book))}>Показать</button>
+              <button type="button" className="btn" onClick={() => { try { commit({ ...sanitizeImport(backup), updatedAt: new Date().toISOString() }); setError(""); } catch { setError("Это не копия данных."); } }}>Загрузить</button>
+            </div>
+            {error && <p className="bad">{error}</p>}
+            <button type="button" className="btn danger" onClick={() => { if (!armed) { setArmed(true); return; } commit(emptyBook()); setArmed(false); }}>
+              {armed ? "Нажмите ещё раз — всё сотрётся" : "Стереть всё"}
             </button>
-          </>
-        ) : authOn ? (
-          <>
-            <p className="muted">Без входа книга остаётся только на этом телефоне.</p>
-            <Link to="/login" className="btn primary">
-              Войти
-            </Link>
-          </>
-        ) : (
-          <p className="muted">Вход выключен. Книга остаётся на этом телефоне.</p>
-        )}
-      </section>
-      <section className="panel stack">
-        <h3>Автозаполнение</h3>
-        <p className="muted">
-          {book.fill.from}–{book.fill.until}
-          {book.fill.weekends ? ", с выходными" : ", без выходных"}
-        </p>
-        <button type="button" className="btn" onClick={onFill}>
-          Настроить и заполнить
-        </button>
-      </section>
-      <section className="panel stack">
-        <h3>Маршрут</h3>
-        <label>
-          Будни, мин
-          <input
-            inputMode="numeric"
-            defaultValue={book.rw}
-            key={`rw-${book.rw}`}
-            onBlur={(event) => {
-              const rw = Number(event.target.value);
-              if (!Number.isFinite(rw) || rw < 30) return;
-              commit((current) => ({ ...current, rw }));
-            }}
-          />
-        </label>
-        <label>
-          Выходные, мин
-          <input
-            inputMode="numeric"
-            defaultValue={book.rh}
-            key={`rh-${book.rh}`}
-            onBlur={(event) => {
-              const rh = Number(event.target.value);
-              if (!Number.isFinite(rh) || rh < 30) return;
-              commit((current) => ({ ...current, rh }));
-            }}
-          />
-        </label>
-        <label>
-          Вес маршрута
-          <input
-            inputMode="decimal"
-            defaultValue={book.rc}
-            key={`rc-${book.rc}`}
-            onBlur={(event) => {
-              const rc = Number(event.target.value);
-              if (!Number.isFinite(rc) || rc < 1) return;
-              commit((current) => ({ ...current, rc }));
-            }}
-          />
-        </label>
-      </section>
-    </section>
-  );
-}
+          </article>
+        </section>
+      )}
 
-function Editor({ title, onClose, children }: { title: string; onClose: () => void; children: ReactNode }) {
-  return (
-    <div className="sheet">
-      <button type="button" className="backdrop" aria-label="Закрыть" onClick={onClose} />
-      <div className="sheet-body">
-        <div className="top">
-          <h3>{title}</h3>
-          <button type="button" className="icon-btn" onClick={onClose} aria-label="Закрыть">
-            ×
-          </button>
+      <nav className="tabs">
+        <button type="button" className={tab === "home" ? "on" : ""} onClick={() => setTab("home")}><CalendarDays size={18} />Сегодня</button>
+        <button type="button" className={tab === "day" ? "on" : ""} onClick={() => setTab("day")}><Plus size={18} />График</button>
+        <button type="button" className={tab === "people" ? "on" : ""} onClick={() => setTab("people")}><Users size={18} />Ученики</button>
+        <button type="button" className={tab === "money" ? "on" : ""} onClick={() => setTab("money")}><Wallet size={18} />Деньги</button>
+        <button type="button" className={tab === "more" ? "on" : ""} onClick={() => setTab("more")}><RefreshCw size={18} />Ещё</button>
+      </nav>
+
+      {sheet && (
+        <div className="sheet">
+          <button type="button" className="backdrop" aria-label="Закрыть" onClick={() => setSheet(null)} />
+          <div className="sheet-body">
+            <h3>{sheet.id ? "Занятие" : "Новая запись"}</h3>
+            <label>Ученик
+              <select value={sheet.sid} onChange={(e) => {
+                const student = book.students.find((s) => s.id === e.target.value);
+                setSheet({ ...sheet, sid: e.target.value, dur: sheet.route ? sheet.dur : student?.dur ?? 60 });
+              }}>
+                {ranked.map(({ s, i }) => <option key={s.id} value={s.id}>{s.name}{s.vip ? " · VIP" : ""}{s.pkg ? ` · осталось ${Math.max(0, i.left)}` : ""}</option>)}
+              </select>
+            </label>
+            <div className="row">
+              <label>Дата<input type="date" value={sheet.date} onChange={(e) => setSheet({ ...sheet, date: e.target.value, dur: sheet.route ? routeMinutes(book, e.target.value) : sheet.dur })} /></label>
+              <label>Начало
+                <select value={sheet.time} onChange={(e) => setSheet({ ...sheet, time: e.target.value })}>
+                  {SLOTS.map((m) => <option key={m}>{hm(m)}</option>)}
+                </select>
+              </label>
+            </div>
+            <div className="chips">
+              <button type="button" className={!sheet.route && sheet.dur === 60 ? "on" : ""} onClick={() => setSheet({ ...sheet, route: false, dur: 60 })}>1 час</button>
+              <button type="button" className={!sheet.route && sheet.dur === 90 ? "on" : ""} onClick={() => setSheet({ ...sheet, route: false, dur: 90 })}>1,5 часа</button>
+              <button type="button" className={!sheet.route && sheet.dur === 120 ? "on" : ""} onClick={() => setSheet({ ...sheet, route: false, dur: 120 })}>2 часа</button>
+              <button type="button" className={sheet.route ? "on" : ""} onClick={() => setSheet({ ...sheet, route: !sheet.route, dur: sheet.route ? 60 : routeMinutes(book, sheet.date), time: sheet.route ? sheet.time : "17:00" })}>Маршрут ГИБДД</button>
+            </div>
+            <p className="muted">{sheet.time}–{hm(toMins(sheet.time) + sheet.dur)}{sheet.route ? " · маршрут" : ""}</p>
+            {error && <p className="bad">{error}</p>}
+            <div className="row wrap">
+              <button type="button" className="btn primary" onClick={saveLesson}>Сохранить</button>
+              {sheet.id && <button type="button" className="btn" onClick={() => setLessonStatus("done")}> Проведено</button>}
+              {sheet.id && <button type="button" className="btn danger" onClick={() => setLessonStatus("noshow")}> Не пришёл</button>}
+              {sheet.id && <button type="button" className="btn" onClick={() => setLessonStatus("cancel")}> Отменить</button>}
+            </div>
+          </div>
         </div>
-        {children}
-      </div>
+      )}
     </div>
   );
+}
+
+function MoneyForm({ title, presets, fuel, onAdd }: { title: string; presets?: number[]; fuel?: boolean; onAdd: (sum: number, kind?: "gas" | "pet") => void }) {
+  const [sum, setSum] = useState(presets?.[1] ? String(presets[1]) : "");
+  const [kind, setKind] = useState<"gas" | "pet">("gas");
+  return (
+    <article className="panel">
+      <h3>{title}</h3>
+      {fuel && (
+        <select value={kind} onChange={(e) => setKind(e.target.value === "pet" ? "pet" : "gas")}>
+          <option value="gas">Газ</option>
+          <option value="pet">Бензин</option>
+        </select>
+      )}
+      <div className="row">
+        <input value={sum} inputMode="numeric" placeholder="Сумма" onChange={(e) => setSum(e.target.value)} />
+        <button type="button" className="btn primary" onClick={() => { const n = Number(sum); if (n > 0) onAdd(n, kind); }}>Добавить</button>
+      </div>
+      {presets && <div className="chips">{presets.map((n) => <button key={n} type="button" onClick={() => setSum(String(n))}>{n}</button>)}</div>}
+    </article>
+  );
+}
+
+function sanitizeImport(raw: string): Book {
+  const parsed = JSON.parse(raw) as Book;
+  if (!Array.isArray(parsed.students) || !Array.isArray(parsed.lessons)) throw new Error("bad");
+  return sanitizeBook(parsed);
 }
