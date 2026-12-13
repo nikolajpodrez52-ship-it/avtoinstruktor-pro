@@ -1,16 +1,12 @@
 import { emptyBook, localWins, sanitizeBook, type Book, type SyncedBook } from "@/lib/book";
+import { openPhoneDb, readPhoneRow, writePhoneRow } from "@/lib/phone-db";
 import { pullBook, pushBook } from "@/lib/sync.functions";
 
 const KEY = "aipro-book-v1";
 
 type LocalState = SyncedBook;
 
-/** Cleared on sign-out so an in-flight reconcile cannot write the book back. */
-let localWrites = true;
-
-export function allowLocalWrites() {
-  localWrites = true;
-}
+let cache: LocalState | null = null;
 
 function readLocal(): LocalState {
   if (typeof localStorage === "undefined") return { revision: 0, book: emptyBook() };
@@ -25,29 +21,46 @@ function readLocal(): LocalState {
 }
 
 function writeLocal(state: LocalState) {
-  if (!localWrites || typeof localStorage === "undefined") return;
+  cache = state;
   localStorage.setItem(KEY, JSON.stringify(state));
-}
-
-export function clearLocalBook() {
-  localWrites = false;
-  if (typeof localStorage === "undefined") return;
   try {
-    localStorage.removeItem(KEY);
+    writePhoneRow(state);
   } catch {
-    /* private mode */
+    // SQLite is the durable copy. localStorage still holds the book if it fails.
   }
 }
 
-/** Persist a server result without bumping `updatedAt` again. */
-export function storeSyncedBook(state: SyncedBook): LocalState {
-  const next = { revision: Number(state.revision) || 0, book: sanitizeBook(state.book) };
-  writeLocal(next);
-  return next;
+function current() {
+  return cache ?? readLocal();
+}
+
+export async function hydrateLocalBook(): Promise<LocalState> {
+  const fallback = readLocal();
+  const seen = cache;
+  try {
+    await openPhoneDb();
+    if (cache && cache !== seen) return cache;
+    const row = readPhoneRow();
+    if (row) {
+      if (cache && Date.parse(cache.book.updatedAt) > Date.parse(row.book.updatedAt)) {
+        writePhoneRow(cache);
+        return cache;
+      }
+      writeLocal(row);
+      return row;
+    }
+    const source = cache ?? fallback;
+    const used = source.book.students.length + source.book.lessons.length > 0 || !source.book.updatedAt.startsWith("1970");
+    if (used) writePhoneRow(source);
+    cache = source;
+    return source;
+  } catch {
+    return cache ?? fallback;
+  }
 }
 
 export function loadLocalBook() {
-  return readLocal();
+  return current();
 }
 
 export function saveLocalBook(book: Book, revision: number) {
@@ -56,18 +69,8 @@ export function saveLocalBook(book: Book, revision: number) {
   return next;
 }
 
-/** Push the phone copy. If the phone changed mid-request, `stale` is true and nothing is overwritten. */
-export async function pushLocalBook(): Promise<{ state: LocalState; stale: boolean; applied: boolean }> {
-  const sent = readLocal();
-  const pushed = await pushBook({ data: { baseRevision: sent.revision, book: sent.book } });
-  const latest = readLocal();
-  if (!localWrites) return { state: latest, stale: false, applied: pushed.applied };
-  if (localWins(latest.book, sent.book)) return { state: latest, stale: true, applied: false };
-  return { state: storeSyncedBook(pushed), stale: false, applied: pushed.applied };
-}
-
 export async function reconcile(): Promise<SyncedBook & { applied: boolean; source: "local" | "remote" }> {
-  const local = readLocal();
+  const local = current();
   const remote = await pullBook();
   if (!remote.revision) {
     if (local.book.students.length + local.book.lessons.length === 0 && local.book.updatedAt.startsWith("1970")) {
