@@ -408,8 +408,8 @@ export function Cabinet() {
               Ставить и в выходные
             </label>
             <div className="row wrap">
-              <button type="button" className="btn primary" onClick={() => runFill("day")}> Заполнить этот день</button>
-              <button type="button" className="btn" onClick={() => runFill("week")}> Заполнить неделю</button>
+              <button type="button" className="btn primary" onClick={() => runFill("day")}>Заполнить этот день</button>
+              <button type="button" className="btn" onClick={() => runFill("week")}>Заполнить неделю</button>
             </div>
             {fillNote && <p className="muted">{fillNote}</p>}
           </article>
@@ -607,9 +607,9 @@ export function Cabinet() {
             {error && <p className="bad">{error}</p>}
             <div className="row wrap">
               <button type="button" className="btn primary" onClick={saveLesson}>Сохранить</button>
-              {sheet.id && <button type="button" className="btn" onClick={() => setLessonStatus("done")}> Проведено</button>}
-              {sheet.id && <button type="button" className="btn danger" onClick={() => setLessonStatus("noshow")}> Не пришёл</button>}
-              {sheet.id && <button type="button" className="btn" onClick={() => setLessonStatus("cancel")}> Отменить</button>}
+              {sheet.id && <button type="button" className="btn" onClick={() => setLessonStatus("done")}>Проведено</button>}
+              {sheet.id && <button type="button" className="btn danger" onClick={() => setLessonStatus("noshow")}>Не пришёл</button>}
+              {sheet.id && <button type="button" className="btn" onClick={() => setLessonStatus("cancel")}>Отменить</button>}
             </div>
           </div>
         </div>
