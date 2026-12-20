@@ -1,5 +1,5 @@
 import { Link } from "@tanstack/react-router";
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import {
   CalendarDays,
   Car,
@@ -19,7 +19,10 @@ import {
   FILL_ORDER,
   addDays,
   earn,
+  completedWeight,
   emptyBook,
+  headerDayLabel,
+  HEADER_DAY_PLACEHOLDER,
   hm,
   longDay,
   planMonth,
@@ -38,6 +41,9 @@ import {
   type Lesson,
   type Theory,
 } from "@/lib/book";
+import { commitDraftNumber, parseDraftNumber } from "@/lib/draft-number";
+import { isShareAbort } from "@/lib/share-error";
+import { parseStudentEdit } from "@/lib/student-edit";
 import { hydrateLocalBook, reconcile, saveLocalBook } from "@/lib/sync-store";
 import { askReminders, initMonitoring, initPush, pushAppEnabled, remind, sentryEnabled } from "@/lib/monitor";
 
@@ -79,7 +85,9 @@ export function Cabinet() {
   const [error, setError] = useState("");
   const [backup, setBackup] = useState("");
   const [armed, setArmed] = useState(false);
-  const [draft, setDraft] = useState({ name: "", phone: "", pkg: "21", dur: "60", vip: false, note: "" });
+  const [heading, setHeading] = useState(HEADER_DAY_PLACEHOLDER);
+  const [draft, setDraft] = useState({ name: "", phone: "", pkg: "21", dur: "60", done: "0", vip: false, note: "" });
+  const studentFormRef = useRef<HTMLElement>(null);
   const [fillFrom, setFillFrom] = useState("07:00");
   const [fillUntil, setFillUntil] = useState("20:00");
   const [fillWeekends, setFillWeekends] = useState(false);
@@ -87,6 +95,7 @@ export function Cabinet() {
   const [fillNote, setFillNote] = useState("");
 
   useEffect(() => {
+    setHeading(headerDayLabel(longDay(today())));
     const stored = localStorage.getItem("aipro-theme");
     const next = stored === "dark";
     setDark(next);
@@ -269,19 +278,32 @@ export function Cabinet() {
     setSheet(null);
   }
 
+  function blankDraft() {
+    return { name: "", phone: "", pkg: "21", dur: "60", done: "0", vip: false, note: "" };
+  }
+
   function saveStudent() {
-    if (!draft.name.trim()) {
-      setError("Введите имя.");
+    const weighed = editing ? completedWeight(book, editing) : 0;
+    const parsed = parseStudentEdit({
+      name: draft.name,
+      pkg: draft.pkg,
+      done: editing ? draft.done : "0",
+      dur: draft.dur,
+      weighed,
+    });
+    if (!parsed.ok) {
+      setError(parsed.error);
       return;
     }
     const patch = {
-      name: draft.name.trim(),
+      name: parsed.name,
       phone: draft.phone.trim(),
-      pkg: Math.max(0, Number(draft.pkg) || 0),
-      dur: draft.dur === "90" ? 90 : 60,
+      pkg: parsed.pkg,
+      dur: parsed.dur,
       vip: draft.vip,
       note: draft.note.trim(),
-    } as const;
+      credit: parsed.credit,
+    };
     const students = editing
       ? book.students.map((s) => (s.id === editing ? { ...s, ...patch } : s))
       : [
@@ -299,7 +321,7 @@ export function Cabinet() {
           },
         ];
     setEditing("");
-    setDraft({ name: "", phone: "", pkg: "21", dur: "60", vip: false, note: "" });
+    setDraft(blankDraft());
     setError("");
     commit({ ...book, students });
   }
@@ -318,7 +340,7 @@ export function Cabinet() {
       <header className="top">
         <div>
           <p className="mark">Автоинструктор PRO</p>
-          <h2>{longDay(clientToday)}</h2>
+          <h2>{heading}</h2>
           <p className="muted">{status}</p>
         </div>
         <div className="top-side">
@@ -448,13 +470,13 @@ export function Cabinet() {
 
       {tab === "people" && (
         <section className="stack">
-          <article className="panel">
+          <article className="panel" ref={studentFormRef}>
             <h3>{editing ? "Изменить ученика" : "Новый ученик"}</h3>
             <input value={draft.name} placeholder="Имя" onChange={(e) => setDraft({ ...draft, name: e.target.value })} />
             <input value={draft.phone} placeholder="Телефон" inputMode="tel" onChange={(e) => setDraft({ ...draft, phone: e.target.value })} />
             <textarea value={draft.note} placeholder="Примечание" rows={3} onChange={(e) => setDraft({ ...draft, note: e.target.value })} />
             <div className="row">
-              <label>Пакет<input value={draft.pkg} inputMode="numeric" onChange={(e) => setDraft({ ...draft, pkg: e.target.value })} /></label>
+              <label>Пакет<input type="text" inputMode="numeric" autoComplete="off" value={draft.pkg} onChange={(e) => setDraft({ ...draft, pkg: e.target.value })} /></label>
               <label>Длина
                 <select value={draft.dur} onChange={(e) => setDraft({ ...draft, dur: e.target.value })}>
                   <option value="60">1 час</option>
@@ -462,6 +484,9 @@ export function Cabinet() {
                 </select>
               </label>
             </div>
+            {editing && (
+              <label>Проведено<input type="text" inputMode="numeric" autoComplete="off" value={draft.done} onChange={(e) => setDraft({ ...draft, done: e.target.value })} /></label>
+            )}
             <label className="check"><input type="checkbox" checked={draft.vip} onChange={(e) => setDraft({ ...draft, vip: e.target.checked })} /> VIP</label>
             {error && tab === "people" && <p className="bad">{error}</p>}
             <button type="button" className="btn primary" onClick={saveStudent}>Сохранить</button>
@@ -489,7 +514,7 @@ export function Cabinet() {
                 <button type="button" className="btn" onClick={() => commit({ ...book, students: book.students.map((x) => x.id === s.id ? { ...x, miss: x.miss + 1, try: new Date().toISOString() } : x) })}>Не дозвонился</button>
                 {i.mute && <button type="button" className="btn" onClick={() => commit({ ...book, students: book.students.map((x) => x.id === s.id ? { ...x, miss: 0 } : x) })}>Ответил</button>}
                 {i.card && <button type="button" className="btn primary" onClick={() => commit({ ...book, students: book.students.map((x) => x.id === s.id ? { ...x, card: today() } : x) })}>Карта сдана</button>}
-                <button type="button" className="btn" onClick={() => { setEditing(s.id); setDraft({ name: s.name, phone: s.phone, pkg: String(s.pkg), dur: String(s.dur), vip: s.vip, note: s.note }); setError(""); }}>Примечание</button>
+                <button type="button" className="btn" onClick={() => { setEditing(s.id); setDraft({ name: s.name, phone: s.phone, pkg: String(s.pkg), dur: String(s.dur), done: String(i.n), vip: s.vip, note: s.note }); setError(""); studentFormRef.current?.scrollIntoView({ block: "start" }); }}>Изменить</button>
               </div>
               {i.fin && (
                 <div className="chips">
@@ -521,20 +546,20 @@ export function Cabinet() {
           </article>
           <article className="panel">
             <h3>Калькулятор</h3>
-            <label>Желаемый доход, ₽<input type="number" value={book.planner.target} onChange={(e) => commit({ ...book, planner: { ...book.planner, target: Number(e.target.value) || 0 } })} /></label>
-            <label>Налог, %<input type="number" value={book.planner.tax} onChange={(e) => commit({ ...book, planner: { ...book.planner, tax: Number(e.target.value) || 0 } })} /></label>
-            <label>Топливо в месяц, ₽<input type="number" value={book.planner.fuel} onChange={(e) => commit({ ...book, planner: { ...book.planner, fuel: Number(e.target.value) || 0 } })} /></label>
-            <label>Доп. доход, ₽<input type="number" value={book.planner.extra} onChange={(e) => commit({ ...book, planner: { ...book.planner, extra: Number(e.target.value) || 0 } })} /></label>
+            <NumericField label="Желаемый доход, ₽" value={book.planner.target} onCommit={(target) => commit({ ...book, planner: { ...book.planner, target } })} />
+            <NumericField label="Налог, %" value={book.planner.tax} onCommit={(tax) => commit({ ...book, planner: { ...book.planner, tax } })} />
+            <NumericField label="Топливо в месяц, ₽" value={book.planner.fuel} onCommit={(fuel) => commit({ ...book, planner: { ...book.planner, fuel } })} />
+            <NumericField label="Доп. доход, ₽" value={book.planner.extra} onCommit={(extra) => commit({ ...book, planner: { ...book.planner, extra } })} />
             <p>Нужно {plan.lessons} занятий, {plan.hours.toLocaleString("ru-RU")} ч, около {plan.students} учеников. В рабочий день примерно {plan.daily.toLocaleString("ru-RU", { maximumFractionDigits: 1 })} занятия.</p>
           </article>
-          <MoneyForm title="Допзанятие" presets={[1500, 2000]} onAdd={(sum) => commit({ ...book, extra: [...book.extra, { id: crypto.randomUUID(), d: today(), sum }] })} />
-          <MoneyForm title="Заправка" fuel onAdd={(sum, kind) => commit({ ...book, fuel: [...book.fuel, { id: crypto.randomUUID(), d: today(), sum, t: kind }] })} />
-          <MoneyForm title="Мойка" onAdd={(sum) => commit({ ...book, wash: [...book.wash, { id: crypto.randomUUID(), d: today(), sum }] })} />
+          <MoneyForm title="Допзанятие" presets={[1500, 2000]} rows={book.extra} onAdd={(sum, date) => commit({ ...book, extra: [...book.extra, { id: crypto.randomUUID(), d: date, sum }] })} />
+          <MoneyForm title="Заправка" fuel rows={book.fuel} onAdd={(sum, date, kind) => commit({ ...book, fuel: [...book.fuel, { id: crypto.randomUUID(), d: date, sum, t: kind }] })} />
+          <MoneyForm title="Мойка" rows={book.wash} onAdd={(sum, date) => commit({ ...book, wash: [...book.wash, { id: crypto.randomUUID(), d: date, sum }] })} />
           <article className="panel">
             <h3><Car size={16} /> Пробег и ТО</h3>
             <p className={serviceLeft <= 0 ? "bad" : "muted"}>{serviceLeft <= 0 ? "Пора на ТО" : `До ТО около ${serviceLeft.toLocaleString("ru-RU")} км`}</p>
-            <label>Текущий пробег<input type="number" value={book.odo.current} onChange={(e) => commit({ ...book, odo: { ...book.odo, current: Number(e.target.value) || 0 } })} /></label>
-            <label>Пробег последнего ТО<input type="number" value={book.odo.lastService} onChange={(e) => commit({ ...book, odo: { ...book.odo, lastService: Number(e.target.value) || 0 } })} /></label>
+            <NumericField label="Текущий пробег" value={book.odo.current} onCommit={(current) => commit({ ...book, odo: { ...book.odo, current } })} />
+            <NumericField label="Пробег последнего ТО" value={book.odo.lastService} onCommit={(lastService) => commit({ ...book, odo: { ...book.odo, lastService } })} />
             <button type="button" className="btn" onClick={() => commit({ ...book, odo: { ...book.odo, lastService: book.odo.current, logs: [...book.odo.logs, { date: today(), km: book.odo.current, delta: 0 }] } })}>Отметить ТО сейчас</button>
           </article>
         </section>
@@ -544,9 +569,9 @@ export function Cabinet() {
         <section className="stack">
           <article className="panel">
             <h3>Ставка</h3>
-            <label>Занятие, ₽<input type="number" value={book.rate} onChange={(e) => commit({ ...book, rate: Number(e.target.value) || 666 })} /></label>
-            <label>Маршрут в будни, мин<input type="number" value={book.rw} onChange={(e) => commit({ ...book, rw: Number(e.target.value) || 180 })} /></label>
-            <label>Маршрут в выходные, мин<input type="number" value={book.rh} onChange={(e) => commit({ ...book, rh: Number(e.target.value) || 120 })} /></label>
+            <NumericField label="Занятие, ₽" value={book.rate} onCommit={(rate) => commit({ ...book, rate })} />
+            <NumericField label="Маршрут в будни, мин" value={book.rw} onCommit={(rw) => commit({ ...book, rw })} />
+            <NumericField label="Маршрут в выходные, мин" value={book.rh} onCommit={(rh) => commit({ ...book, rh })} />
           </article>
           <article className="panel">
             <h3>Напоминания</h3>
@@ -557,7 +582,17 @@ export function Cabinet() {
           </article>
           <article className="panel">
             <h3>Поделиться и почта</h3>
-            <button type="button" className="btn primary" onClick={() => { const url = location.href; if (navigator.share) void navigator.share({ title: "Автоинструктор PRO", url }); else void navigator.clipboard.writeText(url); }}>Отправить ссылку</button>
+            <button type="button" className="btn primary" onClick={() => {
+              const url = location.href;
+              if (typeof navigator.share !== "function") {
+                void navigator.clipboard.writeText(url);
+                return;
+              }
+              void navigator.share({ title: "Автоинструктор PRO", url }).catch((error: unknown) => {
+                if (isShareAbort(error)) return;
+                throw error;
+              });
+            }}>Отправить ссылку</button>
             <a className="btn" href="mailto:angelnik8888@gmail.com?subject=Автоинструктор%20PRO">Написать пожелание</a>
           </article>
           <article className="panel">
@@ -625,9 +660,55 @@ export function Cabinet() {
   );
 }
 
-function MoneyForm({ title, presets, fuel, onAdd }: { title: string; presets?: number[]; fuel?: boolean; onAdd: (sum: number, kind?: "gas" | "pet") => void }) {
+function NumericField({ label, value, onCommit }: { label: string; value: number; onCommit: (next: number) => void }) {
+  const [text, setText] = useState(() => String(value));
+  const focused = useRef(false);
+  useEffect(() => {
+    if (!focused.current) setText(String(value));
+  }, [value]);
+  return (
+    <label>
+      {label}
+      <input
+        type="text"
+        inputMode="numeric"
+        autoComplete="off"
+        value={text}
+        onFocus={() => {
+          focused.current = true;
+        }}
+        onChange={(event) => setText(event.target.value)}
+        onBlur={() => {
+          focused.current = false;
+          const next = commitDraftNumber(text, value);
+          setText(String(next));
+          if (next !== value) onCommit(next);
+        }}
+      />
+    </label>
+  );
+}
+
+function MoneyForm({
+  title,
+  presets,
+  fuel,
+  rows,
+  onAdd,
+}: {
+  title: string;
+  presets?: number[];
+  fuel?: boolean;
+  rows: { id: string; d: string; sum: number }[];
+  onAdd: (sum: number, date: string, kind?: "gas" | "pet") => void;
+}) {
   const [sum, setSum] = useState(presets?.[1] ? String(presets[1]) : "");
   const [kind, setKind] = useState<"gas" | "pet">("gas");
+  const [date, setDate] = useState("");
+  useEffect(() => {
+    setDate((current) => current || today());
+  }, []);
+  const history = [...rows].sort((a, b) => b.d.localeCompare(a.d) || b.id.localeCompare(a.id)).slice(0, 8);
   return (
     <article className="panel">
       <h3>{title}</h3>
@@ -637,11 +718,25 @@ function MoneyForm({ title, presets, fuel, onAdd }: { title: string; presets?: n
           <option value="pet">Бензин</option>
         </select>
       )}
+      <label>
+        Дата
+        <input type="date" value={date} onChange={(event) => setDate(event.target.value)} />
+      </label>
       <div className="row">
-        <input value={sum} inputMode="numeric" placeholder="Сумма" onChange={(e) => setSum(e.target.value)} />
-        <button type="button" className="btn primary" onClick={() => { const n = Number(sum); if (n > 0) onAdd(n, kind); }}>Добавить</button>
+        <input type="text" inputMode="numeric" autoComplete="off" value={sum} placeholder="Сумма" onChange={(e) => setSum(e.target.value)} />
+        <button type="button" className="btn primary" onClick={() => {
+          const n = parseDraftNumber(sum);
+          const chosen = date || today();
+          if (n !== null && n > 0) onAdd(n, chosen, kind);
+        }}>Добавить</button>
       </div>
       {presets && <div className="chips">{presets.map((n) => <button key={n} type="button" onClick={() => setSum(String(n))}>{n}</button>)}</div>}
+      {history.map((row) => (
+        <p key={row.id} className="kv">
+          <span>{/^\d{4}-\d{2}-\d{2}$/.test(row.d) ? shortDate(row.d) : row.d || "без даты"}</span>
+          <b>{rub(row.sum)}</b>
+        </p>
+      ))}
     </article>
   );
 }

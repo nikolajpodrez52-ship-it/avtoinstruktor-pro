@@ -36,6 +36,11 @@ export type Student = {
   card: string;
   th: Theory;
   thd: string;
+  /**
+   * Completed lessons that are not rows in `lessons`.
+   * Old books omit it; that means 0, so the count stays the sum of conducted lessons.
+   */
+  credit?: number;
 };
 
 export type Lesson = {
@@ -149,6 +154,7 @@ export function sanitizeBook(input: unknown): Book {
       card: text(s.card).slice(0, 10),
       th: theory(s.th),
       thd: text(s.thd),
+      credit: num(s.credit, 0),
     })),
     lessons: lessons.slice(0, 4000).map((l) => ({
       id: text(l.id) || crypto.randomUUID(),
@@ -220,6 +226,13 @@ export function weekday(iso: string) {
 export function weekStart(iso: string) {
   return addDays(iso, -((weekday(iso) + 6) % 7));
 }
+/** Same characters on the server and the first client render. The real date is filled in after mount. */
+export const HEADER_DAY_PLACEHOLDER = "\u00a0";
+
+export function headerDayLabel(localLongDay: string | null | undefined): string {
+  return localLongDay ? localLongDay : HEADER_DAY_PLACEHOLDER;
+}
+
 export function longDay(iso: string) {
   const t = new Date(iso + "T12:00:00").toLocaleDateString("ru-RU", {
     weekday: "long",
@@ -248,6 +261,12 @@ export function weight(book: Book, lesson: Lesson) {
   return lesson.route ? book.rc : 1;
 }
 
+export function completedWeight(book: Book, studentId: string) {
+  return book.lessons
+    .filter((lesson) => lesson.sid === studentId && lesson.s === "done")
+    .reduce((sum, lesson) => sum + weight(book, lesson), 0);
+}
+
 export type StudentInfo = {
   n: number;
   last: string;
@@ -271,7 +290,7 @@ export function studentInfo(book: Book, student: Student, now = Date.now()): Stu
     .filter((l) => l.s === "plan" && l.dt >= new Date(now).toISOString().slice(0, 16))
     .map((l) => l.dt)
     .sort()[0] ?? "";
-  const n = done.reduce((sum, l) => sum + weight(book, l), 0);
+  const n = completedWeight(book, student.id) + (Number.isFinite(student.credit) ? student.credit ?? 0 : 0);
   const days = Math.floor((now - new Date(last || student.added).getTime()) / 86400000);
   const left = student.pkg - n;
   const fin = student.pkg > 0 && left <= 0;
