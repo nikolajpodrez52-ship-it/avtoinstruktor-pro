@@ -64,6 +64,13 @@ export function Cabinet() {
   const [revision, setRevision] = useState(0);
   const [tab, setTab] = useState<Tab>("home");
   const [day, setDay] = useState(today());
+  const [clientToday, setClientToday] = useState(today());
+  useEffect(() => {
+    const update = () => setClientToday(today());
+    update();
+    const id = setInterval(update, 60_000);
+    return () => clearInterval(id);
+  }, []);
   const [filter, setFilter] = useState<Filter>("all");
   const [sheet, setSheet] = useState<Sheet>(null);
   const [editing, setEditing] = useState<string>("");
@@ -311,7 +318,7 @@ export function Cabinet() {
       <header className="top">
         <div>
           <p className="mark">Автоинструктор PRO</p>
-          <h2>{longDay(today())}</h2>
+          <h2>{longDay(clientToday)}</h2>
           <p className="muted">{status}</p>
         </div>
         <div className="top-side">
